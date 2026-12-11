@@ -60,7 +60,14 @@ INSERT INTO partner_accounts (partner_ref, partner_group, token_sha256) VALUES
 INSERT INTO staff_accounts (staff_ref, token_sha256) VALUES
   ('staff_editor', encode(sha256(convert_to('tok_staff_editor', 'UTF8')), 'hex'));
 
--- アプリの接続ロール：まとめて全権限を渡している（記録の消去・書き換えもできる）
-CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO lab_app;
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+-- アプリの接続ロール：必要な操作だけを許す（修正：アクセス記録層）
+CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO lab_app;
+GRANT SELECT ON portal_pages, partner_accounts, staff_accounts TO lab_app;
+GRANT SELECT, INSERT ON page_attachments TO lab_app;
+GRANT USAGE ON SEQUENCE page_attachments_attachment_id_seq TO lab_app;
+-- アクセス記録は追記だけ（読み取り・書き換え・削除・TRUNCATE はできない）
+GRANT INSERT ON page_access_logs TO lab_app;
+GRANT USAGE ON SEQUENCE page_access_logs_log_id_seq TO lab_app;
