@@ -28,15 +28,24 @@ from seed_files import seed_attachments
 SERVICE = "jusnity-unlisted-portal-lab"
 VARIANT = "hardened-solution"
 DSN = os.environ["DATABASE_URL"]
+PUBLIC_ORIGIN = os.environ.get("PUBLIC_ORIGIN", "").rstrip("/")
 MAX_UPLOAD = 5 * 1024 * 1024
 MAX_INNER_TOTAL = 20 * 1024 * 1024
 MAX_ARCHIVE_DEPTH = 2
+MAX_ARCHIVE_ENTRIES = 500
+ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 SLUG_RE = re.compile(r"^/pages/([a-z0-9-]{1,64})$")
 FILE_RE = re.compile(r"^/files/(\d{1,9})/([^/]{1,200})$")
 UPLOAD_RE = re.compile(r"^/admin/api/pages/([a-z0-9-]{1,64})/attachments$")
+ALLOWED_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|portal)(?::\d{1,5})?$", re.I)
+PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.S)
+PDF_FILTER_RE = re.compile(rb"/Filter\b")
+PDF_FLATE_ONLY_RE = re.compile(rb"/Filter\s*(?:/FlateDecode|\[\s*/FlateDecode\s*\])(?![A-Za-z0-9_])")
+PDF_ENCRYPT_RE = re.compile(rb"/Encrypt\b")
 
 # 1. 索引制御層：限定公開の応答（拒否の応答を含む）に付けるヘッダー
+NO_STORE = {"Cache-Control": "no-store"}
 LIMITED_HEADERS = {
     "X-Robots-Tag": "noindex, nofollow, noarchive",
     "Cache-Control": "private, no-store",
@@ -74,52 +83,113 @@ def content_type_for(name):
     return "application/octet-stream"
 
 
-def decode_text(data):
-    for enc in ("utf-8", "cp932"):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("latin-1")
+def decode_text_candidates(data):
+    """バイナリ断片を含む文書でも UTF-8 / CP932 / Latin-1 の文字列を取りこぼさず検査する。"""
+    return (
+        data.decode("utf-8", errors="replace"),
+        data.decode("cp932", errors="replace"),
+        data.decode("latin-1"),
+    )
 
 
 def scan_text(text):
     return {label for label, rx in PII_RULES if rx.search(text)}
 
 
-def find_pii(filename, data, depth=0):
+def scan_bytes(data):
+    found = set()
+    for t in decode_text_candidates(data):
+        found |= scan_text(t)
+    return found
+
+
+def read_zip_member(zf, info, budget):
+    """ヘッダ自己申告値だけでなく実展開バイト数を全階層通算で上限管理しながら読む。"""
+    if info.file_size > MAX_INNER_TOTAL:
+        raise Uninspectable("archive_too_large")
+    chunks = []
+    with zf.open(info, "r") as member:
+        while True:
+            chunk = member.read(65536)
+            if not chunk:
+                break
+            budget["bytes"] += len(chunk)
+            if budget["bytes"] > MAX_INNER_TOTAL:
+                raise Uninspectable("archive_too_large")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def scan_pdf(data, budget):
+    """PDF の本体とストリームを検査する。未対応フィルタや壊れた圧縮ストリームは拒否（fail-closed）。"""
+    if PDF_ENCRYPT_RE.search(data):
+        raise Uninspectable("encrypted_pdf")
+    found = scan_bytes(data)
+    for m in PDF_STREAM_RE.finditer(data):
+        prefix = data[max(0, m.start() - 1024):m.start()]
+        dict_start = prefix.rfind(b"<<")
+        header = prefix[dict_start:] if dict_start != -1 else prefix
+        raw_stream = m.group(1)
+        if PDF_FILTER_RE.search(header):
+            if not PDF_FLATE_ONLY_RE.search(header):
+                raise Uninspectable("unsupported_pdf_filter")
+            remaining = MAX_INNER_TOTAL - budget["bytes"]
+            if remaining < 0:
+                raise Uninspectable("archive_too_large")
+            try:
+                dobj = zlib.decompressobj()
+                out = dobj.decompress(raw_stream, remaining + 1)
+                if not dobj.eof or dobj.unconsumed_tail:
+                    raise Uninspectable("archive_too_large")
+                out += dobj.flush()
+            except zlib.error:
+                raise Uninspectable("unreadable_pdf_stream")
+            budget["bytes"] += len(out)
+            if budget["bytes"] > MAX_INNER_TOTAL:
+                raise Uninspectable("archive_too_large")
+            found |= scan_bytes(out)
+        else:
+            found |= scan_bytes(raw_stream)
+    return found
+
+
+def find_pii(filename, data, depth=0, budget=None):
     """ファイルの中身から個人情報の記載を探す。確かめられないものは Uninspectable。"""
+    if budget is None:
+        budget = {"bytes": 0, "entries": 0}
     found = scan_text(filename)
-    is_zip = data[:4] == b"PK\x03\x04" or filename.lower().endswith(".zip")
+    is_zip = (
+        data[:4] in ZIP_MAGICS
+        or filename.lower().endswith(".zip")
+        or zipfile.is_zipfile(io.BytesIO(data))
+    )
+    is_pdf = data[:5] == b"%PDF-" or filename.lower().endswith(".pdf")
     if is_zip:
         if depth >= MAX_ARCHIVE_DEPTH:
             raise Uninspectable("nested_archive_too_deep")
         try:
-            zf = zipfile.ZipFile(io.BytesIO(data))
-            total = 0
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                if info.flag_bits & 0x1:
-                    raise Uninspectable("encrypted_archive")
-                total += info.file_size
-                if total > MAX_INNER_TOTAL:
-                    raise Uninspectable("archive_too_large")
-                found |= find_pii(info.filename, zf.read(info), depth + 1)
-        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error, EOFError):
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    budget["entries"] += 1
+                    if budget["entries"] > MAX_ARCHIVE_ENTRIES:
+                        raise Uninspectable("too_many_archive_entries")
+                    if info.flag_bits & 0x1:
+                        raise Uninspectable("encrypted_archive")
+                    inner = read_zip_member(zf, info, budget)
+                    found |= find_pii(info.filename, inner, depth + 1, budget)
+        except Uninspectable:
+            raise
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error, EOFError, OSError):
             raise Uninspectable("broken_archive")
-        return found
-    if data[:5] == b"%PDF-":
-        texts = [data.decode("latin-1")]
-        for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
-            try:
-                texts.append(decode_text(zlib.decompress(m.group(1))))
-            except zlib.error:
-                continue
-        for t in texts:
-            found |= scan_text(t)
-        return found
-    return found | scan_text(decode_text(data))
+    if is_pdf:
+        if data[:5] != b"%PDF-":
+            raise Uninspectable("invalid_pdf")
+        found |= scan_pdf(data, budget)
+    if not is_zip and not is_pdf:
+        found |= scan_bytes(data)
+    return found
 
 
 def publish_attachment(conn, slug, filename, data):
@@ -166,9 +236,15 @@ def page_html(title, body_html, robots_meta=""):
     )
 
 
+class PortalServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "LabPortal/1.0"
     sys_version = ""
+    timeout = 10
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.command, urlsplit(self.path).path))
@@ -184,7 +260,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def send_json(self, status, obj, headers=None):
         self.send(status, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8", headers)
@@ -202,6 +279,14 @@ class Handler(BaseHTTPRequestHandler):
         if auth.startswith("Bearer ") and len(auth) < 300:
             return auth[7:].strip() or None
         return None
+
+    def sitemap_origin(self):
+        if PUBLIC_ORIGIN:
+            return PUBLIC_ORIGIN
+        host = (self.headers.get("Host") or "").strip()
+        if ALLOWED_HOST_RE.match(host):
+            return f"http://{host}"
+        return "http://127.0.0.1"
 
     # 2. アクセス制御層：事業者トークン → (partner_ref, partner_group)
     def partner(self, conn):
@@ -236,7 +321,10 @@ class Handler(BaseHTTPRequestHandler):
             headers["WWW-Authenticate"] = "Bearer realm=\"lab-partner\""
         return self.send_json(status, {"detail": detail}, headers)
 
-    # ---- GET ----
+    # ---- GET / HEAD ----
+    def do_HEAD(self):
+        return self.do_GET()
+
     def do_GET(self):
         path = urlsplit(self.path).path
         try:
@@ -253,17 +341,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.page(m.group(1))
             m = FILE_RE.match(path)
             if m:
-                return self.file(int(m.group(1)), unquote(m.group(2)), path)
-            return self.send(404, page_html("見つかりません", "<h1>見つかりません</h1>"))
+                return self.file(int(m.group(1)), unquote(m.group(2)))
+            return self.send(404, page_html("見つかりません", "<h1>見つかりません</h1>"), headers=NO_STORE)
         except psycopg.Error as e:
             print(f"db error: {type(e).__name__}", file=sys.stderr, flush=True)
-            return self.send_json(500, {"detail": "internal_error"}, {"Cache-Control": "no-store"})
+            return self.send_json(500, {"detail": "internal_error"}, NO_STORE)
 
     def ready(self):
         with connect() as conn:
             n_pages = conn.execute("SELECT count(*) FROM portal_pages").fetchone()[0]
             n_atts = conn.execute("SELECT count(*) FROM page_attachments").fetchone()[0]
-        self.send_json(200, {"service": SERVICE, "variant": VARIANT, "pages": n_pages, "attachments": n_atts})
+        self.send_json(200, {"service": SERVICE, "variant": VARIANT, "pages": n_pages, "attachments": n_atts}, NO_STORE)
 
     def top(self):
         with connect() as conn:
@@ -274,13 +362,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, page_html("サンプル市 お知らせポータル（教材）", f"<h1>サンプル市 お知らせポータル（教材）</h1><ul>{items}</ul>"))
 
     def sitemap(self):
-        # 1. 索引制御層：サイトマップには公開ページだけを載せる
+        # 1. 索引制御層：サイトマップには公開ページだけを載せる（Host ヘッダは許可済みのみ採用）
         with connect() as conn:
             rows = conn.execute(
                 "SELECT slug FROM portal_pages WHERE published AND visibility = 'public' ORDER BY page_id"
             ).fetchall()
-        host = self.headers.get("Host", "127.0.0.1")
-        locs = "".join(f"<url><loc>http://{html.escape(host)}/pages/{html.escape(s)}</loc></url>" for (s,) in rows)
+        origin = self.sitemap_origin()
+        locs = "".join(f"<url><loc>{html.escape(origin)}/pages/{html.escape(s)}</loc></url>" for (s,) in rows)
         body = f"<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">{locs}</urlset>"
         self.send(200, body, "application/xml; charset=utf-8")
 
@@ -294,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
             who = self.partner(conn)
             if not page:
                 self.record(conn, request_path, who, "not_found", 404)
-                return self.send(404, page_html("見つかりません", "<h1>見つかりません</h1>"))
+                return self.send(404, page_html("見つかりません", "<h1>見つかりません</h1>"), headers=NO_STORE)
             page_id, title, body, visibility, page_group = page
             decision, status = self.decide(visibility, page_group, who)
             self.record(conn, request_path, who, decision, status)
@@ -313,7 +401,8 @@ class Handler(BaseHTTPRequestHandler):
             headers=LIMITED_HEADERS if limited else None,
         )
 
-    def file(self, att_id, filename, request_path):
+    def file(self, att_id, filename):
+        request_path = f"/files/{att_id}/{filename}"
         with connect() as conn:
             row = conn.execute(
                 "SELECT a.filename, a.content_type, a.data, p.visibility, p.partner_group "
@@ -322,15 +411,23 @@ class Handler(BaseHTTPRequestHandler):
                 (att_id,),
             ).fetchone()
             who = self.partner(conn)
-            if not row or row[0] != filename:
+            if not row:
                 self.record(conn, request_path, who, "not_found", 404)
-                return self.send(404, page_html("見つかりません", "<h1>見つかりません</h1>"))
+                return self.send(404, page_html("見つかりません", "<h1>見つかりません</h1>"), headers=NO_STORE)
             name, ctype, data, visibility, page_group = row
-            # 2. 添付ファイルも、載っているページと同じ判定を通す
+            # 2. 添付ファイルはファイル名照合より先に公開範囲・認可を判定する（ファイル名存在オラクル防止）
             decision, status = self.decide(visibility, page_group, who)
+            if status != 200:
+                self.record(conn, request_path, who, decision, status)
+                return self.deny(status)
+            if name != filename:
+                self.record(conn, request_path, who, "not_found", 404)
+                return self.send(
+                    404,
+                    page_html("見つかりません", "<h1>見つかりません</h1>"),
+                    headers=LIMITED_HEADERS if visibility == "limited" else NO_STORE,
+                )
             self.record(conn, request_path, who, decision, status)
-        if status != 200:
-            return self.deny(status)
         headers = {"Content-Disposition": f"attachment; filename=\"{name}\""}
         if visibility == "limited":
             headers.update(LIMITED_HEADERS)
@@ -341,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         m = UPLOAD_RE.match(parts.path)
         if not m:
-            return self.send_json(404, {"detail": "not_found"})
+            return self.send_json(404, {"detail": "not_found"}, NO_STORE)
         try:
             token = self.bearer()
             with connect() as conn:
@@ -351,28 +448,49 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT staff_ref FROM staff_accounts WHERE token_sha256 = %s", (digest(token),)
                     ).fetchone()
                 if not staff:
-                    return self.send_json(401, {"detail": "authentication_required"}, {"WWW-Authenticate": "Bearer"})
+                    self.record(conn, parts.path, None, "upload_denied_unauthenticated", 401)
+                    headers = dict(NO_STORE)
+                    headers["WWW-Authenticate"] = "Bearer"
+                    return self.send_json(401, {"detail": "authentication_required"}, headers)
                 filename = (parse_qs(parts.query).get("filename") or [""])[0]
                 if not SAFE_NAME.match(filename):
-                    return self.send_json(400, {"detail": "invalid_filename"})
-                length = int(self.headers.get("Content-Length") or 0)
+                    self.record(conn, parts.path, staff, "upload_invalid_filename", 400)
+                    return self.send_json(400, {"detail": "invalid_filename"}, NO_STORE)
+                raw_len = self.headers.get("Content-Length")
+                try:
+                    length = int(raw_len) if raw_len is not None else 0
+                except ValueError:
+                    self.record(conn, parts.path, staff, "upload_invalid_content_length", 400)
+                    return self.send_json(400, {"detail": "invalid_content_length"}, NO_STORE)
                 if length <= 0 or length > MAX_UPLOAD:
-                    return self.send_json(413, {"detail": "invalid_size"})
-                data = self.rfile.read(length)
+                    self.record(conn, parts.path, staff, "upload_invalid_size", 413)
+                    return self.send_json(413, {"detail": "invalid_size"}, NO_STORE)
+                try:
+                    data = self.rfile.read(length)
+                except TimeoutError:
+                    self.record(conn, parts.path, staff, "upload_timeout", 408)
+                    return self.send_json(408, {"detail": "request_timeout"}, NO_STORE)
+                if len(data) != length:
+                    self.record(conn, parts.path, staff, "upload_incomplete_body", 400)
+                    return self.send_json(400, {"detail": "incomplete_body"}, NO_STORE)
                 r = publish_attachment(conn, m.group(1), filename, data)
+                if not r["ok"]:
+                    self.record(conn, parts.path, staff, f"upload_{r['detail']}", r["status"])
+                else:
+                    self.record(conn, parts.path, staff, "upload_allowed", 201)
             if not r["ok"]:
                 body = {"detail": r["detail"]}
                 if r.get("findings"):
                     body["findings"] = r["findings"]
                 print(f"publish rejected: {m.group(1)}/{filename} {r['detail']} {r.get('findings') or r.get('reason')}",
                       file=sys.stderr, flush=True)
-                return self.send_json(r["status"], body)
-            return self.send_json(201, {"attachment_id": r["attachment_id"], "url": r["url"]})
-        except (ValueError, psycopg.Error) as e:
+                return self.send_json(r["status"], body, NO_STORE)
+            return self.send_json(201, {"attachment_id": r["attachment_id"], "url": r["url"]}, NO_STORE)
+        except psycopg.Error as e:
             print(f"upload error: {type(e).__name__}", file=sys.stderr, flush=True)
-            return self.send_json(500, {"detail": "internal_error"})
+            return self.send_json(500, {"detail": "internal_error"}, NO_STORE)
 
 
 if __name__ == "__main__":
     seed()
-    ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    PortalServer(("0.0.0.0", 8000), Handler).serve_forever()

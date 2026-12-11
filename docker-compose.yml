@@ -1,5 +1,10 @@
 name: jusnity-lab-d153-solution
 
+networks:
+  backend:
+    internal: true
+  frontend:
+
 services:
   db:
     image: postgres:16-alpine
@@ -9,6 +14,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
       interval: 2s
@@ -22,6 +29,9 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    networks:
+      - backend
+      - frontend
     ports:
       - "127.0.0.1:${LAB_PORT:-23700}:8000"
 
@@ -32,5 +42,7 @@ services:
       CRAWL_ORIGIN: http://portal:8000
     depends_on:
       - portal
+    networks:
+      - frontend
     ports:
       - "127.0.0.1:${LAB_SEARCH_PORT:-23701}:8100"

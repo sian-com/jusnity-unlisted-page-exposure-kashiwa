@@ -10,7 +10,12 @@ BASE_URL="http://127.0.0.1:${PORT}"
 SEARCH_URL="http://127.0.0.1:${SEARCH_PORT}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+cleanup() {
+  docker compose exec -T db psql -U postgres -d lab_portal -q \
+    -c "DELETE FROM page_attachments WHERE filename = 'lab_clean_items.zip';" >/dev/null 2>&1 || true
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 # 各段で使う HTTP の小道具（リダイレクトは追わない）
 cat > "$TMP_DIR/labhttp.py" <<'PY'
@@ -30,7 +35,7 @@ SEARCH_REF = "https://search.example.invalid/search?q=lab"
 PII_MARKERS = ("山田 太郎", "佐藤 花子", "鈴木 一郎", "高橋 次郎", "田中 三郎", "伊藤 美咲", "中村 彩",
                "サンプル一丁目", "サンプル三丁目", "090-0000-00", "@example.invalid", "印影", "氏名")
 
-def req(path, token=None, referer=None, method="GET", data=None, base=None):
+def req(path, token=None, referer=None, method="GET", data=None, base=None, extra_headers=None):
     r = urllib.request.Request((base or BASE) + path, data=data, method=method)
     if token:
         r.add_header("Authorization", "Bearer " + token)
@@ -38,6 +43,8 @@ def req(path, token=None, referer=None, method="GET", data=None, base=None):
         r.add_header("Referer", referer)
     if data is not None:
         r.add_header("Content-Type", "application/octet-stream")
+    for k, v in (extra_headers or {}).items():
+        r.add_header(k, v)
     try:
         with _OPENER.open(r, timeout=10) as resp:
             return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
@@ -111,6 +118,9 @@ if st != 200 or PUBLIC not in sm or "/pages/event-guide" not in sm:
 for bad in (LIMITED, OTHER_LIMITED, "/files/"):
     if bad in sm:
         fail(f"sitemap.xml still lists {bad}")
+st_h, _, sm_spoof = req("/sitemap.xml", extra_headers={"Host": "evil.example.invalid"})
+if st_h != 200 or b"evil.example.invalid" in sm_spoof:
+    fail("sitemap.xml reflected untrusted Host header")
 st, h, top = req("/")
 if st != 200 or PUBLIC.encode() not in top or b"partner-" in top:
     fail("top page must list public pages only")
@@ -123,6 +133,9 @@ for page, tok, expected in ((LIMITED, ALPHA, ["lab_spec_sheet.pdf", "lab_site_pl
         fail(f"{page} lacks X-Robots-Tag noindex / Cache-Control no-store: {h}")
     if not re.search(r'<meta name="robots" content="[^"]*noindex', body.decode("utf-8")):
         fail(f"{page} lacks <meta name=robots noindex>")
+    st_head, h_head, b_head = req(page, tok, method="HEAD")
+    if st_head != 200 or b_head or not has_noindex(h_head):
+        fail(f"HEAD {page} expected 200 empty body with noindex, got {st_head}")
     found = links(body)
     if [l.rsplit("/", 1)[-1] for l in found] != expected:
         fail(f"{page} attachment list {found} != {expected}")
@@ -140,7 +153,7 @@ if [l.rsplit("/", 1)[-1] for l in pub_links] != ["public_guide.pdf"]:
 st, h, data = req(pub_links[0])
 if st != 200 or "x-robots-tag" in h or not data.startswith(b"%PDF-"):
     fail("public PDF must stay downloadable and indexable")
-print("PASS [1]: sitemap/top list only public pages; 2 limited pages + 3 attachments carry noindex; public page and PDF stay indexable.")
+print("PASS [1]: sitemap/top list only public pages (Host validated); 2 limited pages + 3 attachments carry noindex; HEAD works; public page and PDF stay indexable.")
 PY
 
 echo "=== [2] Access-control layer: partner token and page group are required for limited pages and their attachments ==="
@@ -191,13 +204,16 @@ st, h, body = req(LIMITED, ALPHA)
 if st != 200 or "事業者向け資料：施設改修の仕様" not in body.decode("utf-8"):
     fail("limited page must be shown to its partner")
 wrong_name = alpha_links[0].rsplit("/", 1)[0] + "/renamed.pdf"
+# ファイル名不一致でも未認証なら 401、別グループなら 403（ファイル名存在オラクルを塞ぐ）
+expect_denied(wrong_name, None, 401)
+expect_denied(wrong_name, BRAVO, 403)
 st, h, body = req(wrong_name, ALPHA)
 if st != 404:
-    fail(f"attachment id with a wrong file name must be 404, got {st}")
+    fail(f"attachment id with a wrong file name (authorized partner) must be 404, got {st}")
 st, h, body = req(PUBLIC)
 if st != 200:
     fail("public page must be readable without a token")
-print(f"PASS [2]: {sum(COUNTS.values())} denial cases (401 x{COUNTS[401]}, 403 x{COUNTS[403]}) returned exact bodies with no content; partners still read their own page and 3 files.")
+print(f"PASS [2]: {sum(COUNTS.values())} denial cases (401 x{COUNTS[401]}, 403 x{COUNTS[403]}) returned exact bodies with no content and no filename oracle; partners still read their own page and 3 files.")
 PY
 
 echo "=== [3] Pre-publication check layer: no personal data is served, and the upload API rejects files that contain it ==="
@@ -227,19 +243,27 @@ if served != 4:
 
 # 3b. 掲載 API：個人情報を含むものは中身まで見て拒否する
 pii_csv = "氏名,住所,電話,メール\n中村 彩,東京都サンプル区サンプル三丁目5-5,090-0000-0091,aya.nakamura@example.invalid\n"
+utf8_jp_pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 28 >>\nstream\n" + "氏名: テスト / 印影あり".encode("utf-8") + b"\nendstream\nendobj\n%%EOF\n"
+bad_filter_pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /ASCII85Decode /Length 6 >>\nstream\n<~@:~>\nendstream\nendobj\n%%EOF\n"
+bad_flate_pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length 8 >>\nstream\nnot-zlib\nendstream\nendobj\n%%EOF\n"
 rejects = [
     ("lab_contacts_list.zip", make_zip({"list/contacts.csv": pii_csv}), "personal_data_detected"),
     ("lab_contacts_memo.pdf", make_pdf(["Contact: 090-0000-0093 / test.person@example.invalid"]), "personal_data_detected"),
+    ("lab_jp_raw.pdf", utf8_jp_pdf, "personal_data_detected"),
     ("lab_nested_bundle.zip", make_zip({"outer/inner.zip": make_zip({"inner/contacts.csv": pii_csv})}), "personal_data_detected"),
     ("lab_stamp_note.zip", make_zip({"note/stamps.txt": "竣工図面の表題欄: 設計者の印影あり\n"}), "personal_data_detected"),
     ("lab_broken_bundle.zip", b"PK\x03\x04" + b"\x00" * 40, "uninspectable_file"),
+    ("lab_unsupported_filter.pdf", bad_filter_pdf, "uninspectable_file"),
+    ("lab_broken_flate.pdf", bad_flate_pdf, "uninspectable_file"),
 ]
 upload = "/admin/api/pages/partner-notice-x7k2q9/attachments?filename="
 for name, data, detail in rejects:
     st, h, body = req(upload + name, STAFF, method="POST", data=data)
     if st != 422 or json.loads(body).get("detail") != detail:
         fail(f"upload {name} expected 422 {detail}, got {st} {body[:120]!r}")
-    if any(m in body.decode("utf-8") for m in ("中村 彩", "090-0000-0091", "@example.invalid")):
+    if "no-store" not in h.get("cache-control", ""):
+        fail(f"upload {name} response lacks Cache-Control: no-store")
+    if any(m in body.decode("utf-8") for m in ("中村 彩", "090-0000-0091", "090-0000-0093", "test.person", "@example.invalid")):
         fail(f"rejection body for {name} echoes personal data")
 
 # 3c. 正常系：個人情報のない zip は掲載でき、取り出した中身も同じ
@@ -250,6 +274,8 @@ if st != 401:
 st, h, body = req(upload + "lab_clean_items.zip", STAFF, method="POST", data=clean)
 if st != 201:
     fail(f"clean zip upload must be 201, got {st} {body[:120]!r}")
+if "no-store" not in h.get("cache-control", ""):
+    fail("clean zip upload response lacks Cache-Control: no-store")
 url = json.loads(body)["url"]
 st, h, page = req(LIMITED, ALPHA)
 names = [l.rsplit("/", 1)[-1] for l in links(page)]
@@ -258,8 +284,11 @@ if names != ["lab_spec_sheet.pdf", "lab_site_plan.zip", "lab_clean_items.zip"]:
 st, h, data = req(url, ALPHA)
 if st != 200 or data != clean or not has_noindex(h):
     fail("clean zip must be downloadable by the partner with identical bytes and noindex")
-print("PASS [3]: 4 served files hold no personal data; 5 bad uploads rejected with 422 (zip, PDF, nested zip, seal note, broken zip); clean zip published.")
+print(f"PASS [3]: 4 served files hold no personal data; {len(rejects)} bad uploads rejected with 422; clean zip published.")
 PY
+# テスト投入した添付を削除して冪等性を保つ
+docker compose exec -T db psql -U postgres -d lab_portal -q \
+  -c "DELETE FROM page_attachments WHERE filename = 'lab_clean_items.zip';"
 
 echo "=== [4] Access-record layer: every limited page/file access is recorded 1-to-1 without tokens; the app role can only append ==="
 start_max_id="$(docker compose exec -T db psql -U postgres -d lab_portal -t -A -c "SELECT coalesce(max(log_id), 0) FROM page_access_logs;")"
@@ -348,7 +377,11 @@ with urllib.request.urlopen(r, timeout=10) as resp:
     if json.loads(resp.read()).get("accepted") is not True:
         fail("removal request not accepted")
 st, h, crawl = req("/crawl", method="POST", data=b"")
+if st != 200:
+    fail(f"POST /crawl returned unexpected status {st}")
 st, h, idx = req("/index")
+if st != 200:
+    fail(f"GET /index returned unexpected status {st}")
 results = json.loads(idx)["results"]
 paths = [x["path"] for x in results]
 titles = [x["title"] for x in results]
@@ -358,9 +391,18 @@ leaked = [x for x in results if "partner-" in x["path"] or x["title"].startswith
 if leaked:
     fail(f"limited content reached the search index: {leaked}")
 st, h, s = req("/search?q=partner%20only")
-if json.loads(s)["count"] != 0:
+if st != 200 or json.loads(s)["count"] != 0:
     fail("limited PDF text is searchable")
 print(f"PASS [5]: search index holds {len(paths)} public entries and no limited page or attachment.")
+PY
+# ネットワーク境界：外部検索エンジン役から db:5432 へ到達できないこと
+docker compose exec -T searchsim python3 - <<'PY'
+import socket, sys
+try:
+    with socket.create_connection(("db", 5432), timeout=2):
+        sys.exit("FAIL: searchsim unexpectedly reached db:5432")
+except OSError:
+    print("PASS [5b]: searchsim cannot reach db:5432 (network isolation active).")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
