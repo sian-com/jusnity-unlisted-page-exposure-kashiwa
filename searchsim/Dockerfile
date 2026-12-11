@@ -1,0 +1,11 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+COPY searchsim.py ./
+
+USER 65534:65534
+EXPOSE 8100
+CMD ["python3", "searchsim.py"]

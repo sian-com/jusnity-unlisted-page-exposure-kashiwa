@@ -1,0 +1,36 @@
+name: jusnity-lab-d153-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_portal
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  portal:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_portal
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LAB_PORT:-23700}:8000"
+
+  # 外部の検索エンジンを模した巡回役（修正の対象外）。認証情報は持たない
+  searchsim:
+    build: ./searchsim
+    environment:
+      CRAWL_ORIGIN: http://portal:8000
+    depends_on:
+      - portal
+    ports:
+      - "127.0.0.1:${LAB_SEARCH_PORT:-23701}:8100"
